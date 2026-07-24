@@ -198,46 +198,48 @@ async def process_new_post_text(message: types.Message, state: FSMContext):
         reply_markup=get_post_keyboard(internal_id, post_info["url"])
     )
 
-# 6. Webhook для Apify (Повністю захищений від статус-коду 500)
+# 6. Webhook для Apify (Універсальний зчитувач тексту)
 async def handle_apify_webhook(request):
     try:
         data = await request.json()
         
-        # Перевірка на порожній чи некоректний JSON
         if not data:
             print("⚠️ Webhook отримано, але JSON порожній.")
             return web.Response(text="OK (empty)", status=200)
 
-        posts = data if isinstance(data, list) else [data]
+        # Витягаємо масив постів незалежно від структури
+        if isinstance(data, dict):
+            posts = data.get("items") or data.get("defaultDatasetItems") or [data]
+        elif isinstance(data, list):
+            posts = data
+        else:
+            posts = [data]
 
         for post in posts:
-            # Перевіряємо, чи є пост словником (не None, не рядок, не число)
             if not isinstance(post, dict):
                 continue
 
-            post_id = post.get("id") or post.get("url")
-
-            # Перевіряємо наявність ID та чи ми його вже не обробляли
+            # Шукаємо ID (підтримує postId, id, url, facebookUrl)
+            post_id = post.get("postId") or post.get("id") or post.get("url") or post.get("facebookUrl")
             if not post_id or post_id in PROCESSED_POSTS:
                 continue
 
-            raw_text = post.get("text") or ""
-            # Якщо немає тексту або він коротший за 15 символів — пропускаємо
+            # ШУКАЄМО ТЕКСТ (і з великої Text, і з малої text, і previewDescription)
+            raw_text = post.get("Text") or post.get("text") or post.get("previewDescription") or ""
+            
             if not isinstance(raw_text, str) or len(raw_text.strip()) < 15:
                 continue
 
             PROCESSED_POSTS.add(post_id)
 
-            page_name = post.get("pageName") or "Facebook Джерело"
-            post_url = post.get("url") or ""
+            page_name = post.get("pageName") or post.get("Page Name") or "Facebook Джерело"
+            post_url = post.get("url") or post.get("facebookUrl") or ""
 
-            # Генерація унікального ID для кнопок в Telegram
             internal_id = str(uuid.uuid4())[:8]
 
-            # Переклад та стилізація через GPT-4o-mini
+            # Переклад та стилізація через AI
             translation, styled = await process_text_with_ai(raw_text)
 
-            # Збереження даних поста в оперативну пам'ять
             POSTS_DATA[internal_id] = {
                 "original_translation": translation,
                 "styled_text": styled,
@@ -245,7 +247,6 @@ async def handle_apify_webhook(request):
                 "page_name": page_name
             }
 
-            # Форматування картки для особистих повідомлень
             card_text = (
                 f"📌 **Джерело:** {page_name}\n"
                 f"───────────────────\n"
@@ -256,7 +257,6 @@ async def handle_apify_webhook(request):
                 f"{styled}"
             )
 
-            # Надсилання картки в приватний чат
             await bot.send_message(
                 chat_id=MY_TELEGRAM_ID,
                 text=card_text,
@@ -264,12 +264,10 @@ async def handle_apify_webhook(request):
                 reply_markup=get_post_keyboard(internal_id, post_url)
             )
 
-        # Повертаємо 200 OK для Apify, щоб він вважав запуск успішним
         return web.Response(text="OK", status=200)
 
     except Exception as e:
-        print(f"❌ Критична помилка обробки Webhook: {e}")
-        # Повертаємо 200 навіть при помилці, щоб Apify не робив нескінченні повторні спроби (Retry)
+        print(f"❌ Помилка обробки Webhook: {e}")
         return web.Response(text="Handled Error", status=200)
 
 # 7. Запуск сервера та Polling для Bot Dispatcher (FSM та кнопки)
