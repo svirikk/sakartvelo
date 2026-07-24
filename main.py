@@ -198,7 +198,7 @@ async def process_new_post_text(message: types.Message, state: FSMContext):
         reply_markup=get_post_keyboard(internal_id, post_info["url"])
     )
 
-# 6. Webhook для Apify (З детальним логгуванням)
+# 6. Webhook для Apify (Максимально гнучкий пошук ID та тексту)
 async def handle_apify_webhook(request):
     try:
         data = await request.json()
@@ -211,48 +211,49 @@ async def handle_apify_webhook(request):
         # Витягаємо масив постів
         if isinstance(data, dict):
             posts = data.get("items") or data.get("defaultDatasetItems") or [data]
-            print(f"📂 Витягнуто з об'єкта. Ключі: {data.keys()}")
         elif isinstance(data, list):
             posts = data
         else:
             posts = [data]
 
-        print(f"🔍 Знайдено постів для обробки: {len(posts)}")
+        print(f"🔍 Знайдено елементів/постів для обробки: {len(posts)}")
 
         for i, post in enumerate(posts):
             print(f"\n--- Обробка поста #{i+1} ---")
+            
+            # Якщо пост це рядок або щось дивне
             if not isinstance(post, dict):
                 print("❌ Пост не є словником, пропускаємо.")
                 continue
 
-            # Шукаємо ID
-            post_id = post.get("postId") or post.get("id") or post.get("url") or post.get("facebookUrl")
-            print(f"🆔 ID поста: {post_id}")
-            
-            if not post_id:
-                print("⏭️ Пропуск: Не знайдено ID.")
-                continue
-                
-            if post_id in PROCESSED_POSTS:
-                print(f"⏭️ Пропуск: Цей пост вже був оброблений раніше.")
-                continue
-
-            # Шукаємо ТЕКСТ
-            raw_text = post.get("Text") or post.get("text") or post.get("previewDescription") or ""
-            print(f"📝 Текст (перші 50 симв): {repr(raw_text[:50])}...")
+            # ШУКАЄМО ТЕКСТ ПЕРШИМ (щоб на його основі згенерувати ID, якщо його немає)
+            raw_text = post.get("Text") or post.get("text") or post.get("previewDescription") or post.get("caption") or ""
             
             if not isinstance(raw_text, str) or len(raw_text.strip()) < 15:
                 print(f"⏭️ Пропуск: Текст відсутній або надто короткий (довжина {len(raw_text)}).")
+                continue
+
+            # Шукаємо ID або створюємо його з перших 30 символів тексту, якщо ID відсутній
+            post_id = post.get("postId") or post.get("id") or post.get("url") or post.get("facebookUrl") or post.get("facebookID")
+            if not post_id:
+                # Генеруємо надійний унікальний ID на основі тексту поста
+                post_id = str(hash(raw_text.strip()))
+                print(f"⚠️ ID не знайдено в полях, згенеровано автоматично з тексту: {post_id}")
+            else:
+                print(f"🆔 ID поста: {post_id}")
+
+            if post_id in PROCESSED_POSTS:
+                print(f"⏭️ Пропуск: Цей пост вже був оброблений раніше.")
                 continue
 
             print("✅ Всі перевірки пройдені! Відправляємо до AI...")
             PROCESSED_POSTS.add(post_id)
 
             page_name = post.get("pageName") or post.get("Page Name") or "Facebook Джерело"
-            post_url = post.get("url") or post.get("facebookUrl") or ""
+            post_url = post.get("url") or post.get("facebookUrl") or "https://www.facebook.com"
             internal_id = str(uuid.uuid4())[:8]
 
-            # Переклад
+            # Переклад та стилізація через AI
             translation, styled = await process_text_with_ai(raw_text)
 
             POSTS_DATA[internal_id] = {
