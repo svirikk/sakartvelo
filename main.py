@@ -1,6 +1,7 @@
 import os
 import asyncio
 import uuid
+import aiohttp
 from aiohttp import web
 from aiogram import Bot, Dispatcher, F, types
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
@@ -14,6 +15,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 MY_TELEGRAM_ID = int(os.getenv("MY_TELEGRAM_ID"))
 CHANNEL_ID = os.getenv("CHANNEL_ID")  # Наприклад: "@my_channel_username" або "-100123456789"
+APIFY_TOKEN = os.getenv("APIFY_TOKEN")  # Особистий API токен з Apify -> Settings -> Integrations
 
 bot = Bot(token=BOT_TOKEN)
 dp = Dispatcher(storage=MemoryStorage())
@@ -198,103 +200,106 @@ async def process_new_post_text(message: types.Message, state: FSMContext):
         reply_markup=get_post_keyboard(internal_id, post_info["url"])
     )
 
-# 6. Webhook для Apify (PRO-версія: самостійно забирає дані через API)
+# 6a. Завантаження items з датасету Apify через офіційний API (з токеном!)
+async def fetch_apify_dataset_items(dataset_id: str) -> list:
+    if not APIFY_TOKEN:
+        print("❌ Не задано APIFY_TOKEN у змінних оточення! Додай його на Railway.")
+        return []
+
+    url = f"https://api.apify.com/v2/datasets/{dataset_id}/items"
+    params = {
+        "token": APIFY_TOKEN,
+        "format": "json",
+        "clean": "true"
+    }
+
+    async with aiohttp.ClientSession() as session:
+        async with session.get(url, params=params) as resp:
+            if resp.status == 200:
+                items = await resp.json()
+                print(f"✅ Завантажено {len(items)} постів з датасету {dataset_id}")
+                return items
+            else:
+                body = await resp.text()
+                print(f"❌ Помилка завантаження датасету: {resp.status}")
+                print(f"   Відповідь Apify: {body[:500]}")
+                return []
+
+# 6b. Обробка одного поста (переклад + стилізація + відправка картки)
+async def process_and_send_post(post: dict):
+    post_id = post.get("id") or post.get("url")
+
+    if not post_id or post_id in PROCESSED_POSTS:
+        return
+    PROCESSED_POSTS.add(post_id)
+
+    raw_text = post.get("text", "")
+    if not raw_text or len(raw_text) < 15:
+        return
+
+    page_name = post.get("pageName", "Facebook Джерело")
+    post_url = post.get("url", "")
+
+    internal_id = str(uuid.uuid4())[:8]
+
+    translation, styled = await process_text_with_ai(raw_text)
+
+    POSTS_DATA[internal_id] = {
+        "original_translation": translation,
+        "styled_text": styled,
+        "url": post_url,
+        "page_name": page_name
+    }
+
+    card_text = (
+        f"📌 **Джерело:** {page_name}\n"
+        f"───────────────────\n"
+        f"📖 **Оригінал (Точний переклад):**\n"
+        f"{translation}\n\n"
+        f"───────────────────\n"
+        f"✨ **Стилізовано під канал:**\n"
+        f"{styled}"
+    )
+
+    await bot.send_message(
+        chat_id=MY_TELEGRAM_ID,
+        text=card_text,
+        parse_mode="Markdown",
+        reply_markup=get_post_keyboard(internal_id, post_url)
+    )
+
+# 6c. Webhook для Apify — приймає СПОВІЩЕННЯ про завершення рану, а не самі пости
 async def handle_apify_webhook(request):
     try:
+        print("📦 ОТРИМАНО ВЕБХУК ВІД APIFY")
         data = await request.json()
-        print("📦 ОТРИМАНО ВЕБХУК ВІД APIFY.")
-        
-        if not data:
-            return web.Response(text="OK (empty)", status=200)
 
-        posts = []
-        
-        # 1. Перевіряємо, чи це стандартний вебхук (є datasetId)
-        dataset_id = data.get("resource", {}).get("defaultDatasetId")
-        
+        # Apify webhook надсилає сповіщення про подію, а не масив постів.
+        # Реальні дані лежать у полі resource.defaultDatasetId
+        dataset_id = None
+        if isinstance(data, dict):
+            resource = data.get("resource", {})
+            dataset_id = resource.get("defaultDatasetId")
+
+        # Фолбек: якщо хтось шле датасет прямим масивом (наприклад, ти тестуєш вручну)
         if dataset_id:
             print(f"🔗 Знайдено ID датасету: {dataset_id}. Завантажуємо пости...")
-            url = f"https://api.apify.com/v2/datasets/{dataset_id}/items"
-            
-            # Робимо запит до Apify напряму
-            import aiohttp
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url) as resp:
-                    if resp.status == 200:
-                        posts = await resp.json()
-                        print(f"📥 Успішно завантажено {len(posts)} постів!")
-                    else:
-                        print(f"❌ Помилка завантаження датасету: {resp.status}")
+            posts = await fetch_apify_dataset_items(dataset_id)
+        elif isinstance(data, list):
+            posts = data
         else:
-            # 2. Резервний варіант (якщо прийшли прямі дані)
-            if isinstance(data, dict):
-                posts = data.get("items") or data.get("defaultDatasetItems") or [data]
-            elif isinstance(data, list):
-                posts = data
+            print("⚠️ Не вдалося знайти ні defaultDatasetId, ні масив постів у тілі запиту.")
+            posts = []
 
         print(f"🔍 Кількість постів для обробки: {len(posts)}")
 
-        for i, post in enumerate(posts):
-            print(f"\n--- Обробка поста #{i+1} ---")
-            if not isinstance(post, dict):
-                continue
-
-            # Шукаємо текст
-            raw_text = post.get("Text") or post.get("text") or post.get("previewDescription") or ""
-            
-            if not isinstance(raw_text, str) or len(raw_text.strip()) < 15:
-                print(f"⏭️ Пропуск: Текст відсутній або надто короткий.")
-                continue
-
-            # Шукаємо ID або генеруємо з тексту
-            post_id = post.get("postId") or post.get("id") or post.get("url") or post.get("facebookUrl")
-            if not post_id:
-                post_id = str(hash(raw_text.strip()))
-                
-            if post_id in PROCESSED_POSTS:
-                print(f"⏭️ Пропуск: Пост вже оброблявся.")
-                continue
-
-            print("✅ Дані коректні! Відправляємо до AI...")
-            PROCESSED_POSTS.add(post_id)
-
-            page_name = post.get("pageName") or post.get("Page Name") or "Facebook Джерело"
-            post_url = post.get("url") or post.get("facebookUrl") or "https://www.facebook.com"
-            internal_id = str(uuid.uuid4())[:8]
-
-            # Переклад та стилізація через AI
-            translation, styled = await process_text_with_ai(raw_text)
-
-            POSTS_DATA[internal_id] = {
-                "original_translation": translation,
-                "styled_text": styled,
-                "url": post_url,
-                "page_name": page_name
-            }
-
-            card_text = (
-                f"📌 **Джерело:** {page_name}\n"
-                f"───────────────────\n"
-                f"📖 **Оригінал (Точний переклад):**\n"
-                f"{translation}\n\n"
-                f"───────────────────\n"
-                f"✨ **Стилізовано під канал:**\n"
-                f"{styled}"
-            )
-
-            await bot.send_message(
-                chat_id=MY_TELEGRAM_ID,
-                text=card_text,
-                parse_mode="Markdown",
-                reply_markup=get_post_keyboard(internal_id, post_url)
-            )
-            print("🚀 Картка успішно відправлена в Telegram!")
+        for post in posts:
+            await process_and_send_post(post)
 
         return web.Response(text="OK", status=200)
-
     except Exception as e:
-        print(f"❌ Критична помилка обробки Webhook: {e}")
-        return web.Response(text="Handled Error", status=200)
+        print(f"Error handling webhook: {e}")
+        return web.Response(text="Error", status=500)
 
 # 7. Запуск сервера та Polling для Bot Dispatcher (FSM та кнопки)
 app = web.Application()
