@@ -198,46 +198,61 @@ async def process_new_post_text(message: types.Message, state: FSMContext):
         reply_markup=get_post_keyboard(internal_id, post_info["url"])
     )
 
-# 6. Webhook для Apify (Універсальний зчитувач тексту)
+# 6. Webhook для Apify (З детальним логгуванням)
 async def handle_apify_webhook(request):
     try:
         data = await request.json()
+        print(f"📦 ОТРИМАНО ВЕБХУК. Тип даних: {type(data)}")
         
         if not data:
             print("⚠️ Webhook отримано, але JSON порожній.")
             return web.Response(text="OK (empty)", status=200)
 
-        # Витягаємо масив постів незалежно від структури
+        # Витягаємо масив постів
         if isinstance(data, dict):
             posts = data.get("items") or data.get("defaultDatasetItems") or [data]
+            print(f"📂 Витягнуто з об'єкта. Ключі: {data.keys()}")
         elif isinstance(data, list):
             posts = data
         else:
             posts = [data]
 
-        for post in posts:
+        print(f"🔍 Знайдено постів для обробки: {len(posts)}")
+
+        for i, post in enumerate(posts):
+            print(f"\n--- Обробка поста #{i+1} ---")
             if not isinstance(post, dict):
+                print("❌ Пост не є словником, пропускаємо.")
                 continue
 
-            # Шукаємо ID (підтримує postId, id, url, facebookUrl)
+            # Шукаємо ID
             post_id = post.get("postId") or post.get("id") or post.get("url") or post.get("facebookUrl")
-            if not post_id or post_id in PROCESSED_POSTS:
+            print(f"🆔 ID поста: {post_id}")
+            
+            if not post_id:
+                print("⏭️ Пропуск: Не знайдено ID.")
+                continue
+                
+            if post_id in PROCESSED_POSTS:
+                print(f"⏭️ Пропуск: Цей пост вже був оброблений раніше.")
                 continue
 
-            # ШУКАЄМО ТЕКСТ (і з великої Text, і з малої text, і previewDescription)
+            # Шукаємо ТЕКСТ
             raw_text = post.get("Text") or post.get("text") or post.get("previewDescription") or ""
+            print(f"📝 Текст (перші 50 симв): {repr(raw_text[:50])}...")
             
             if not isinstance(raw_text, str) or len(raw_text.strip()) < 15:
+                print(f"⏭️ Пропуск: Текст відсутній або надто короткий (довжина {len(raw_text)}).")
                 continue
 
+            print("✅ Всі перевірки пройдені! Відправляємо до AI...")
             PROCESSED_POSTS.add(post_id)
 
             page_name = post.get("pageName") or post.get("Page Name") or "Facebook Джерело"
             post_url = post.get("url") or post.get("facebookUrl") or ""
-
             internal_id = str(uuid.uuid4())[:8]
 
-            # Переклад та стилізація через AI
+            # Переклад
             translation, styled = await process_text_with_ai(raw_text)
 
             POSTS_DATA[internal_id] = {
@@ -263,6 +278,7 @@ async def handle_apify_webhook(request):
                 parse_mode="Markdown",
                 reply_markup=get_post_keyboard(internal_id, post_url)
             )
+            print("🚀 Успішно відправлено в Telegram!")
 
         return web.Response(text="OK", status=200)
 
