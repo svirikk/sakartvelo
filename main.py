@@ -198,55 +198,64 @@ async def process_new_post_text(message: types.Message, state: FSMContext):
         reply_markup=get_post_keyboard(internal_id, post_info["url"])
     )
 
-# 6. Webhook для Apify (Максимально гнучкий пошук ID та тексту)
+# 6. Webhook для Apify (PRO-версія: самостійно забирає дані через API)
 async def handle_apify_webhook(request):
     try:
         data = await request.json()
-        print(f"📦 ОТРИМАНО ВЕБХУК. Тип даних: {type(data)}")
+        print("📦 ОТРИМАНО ВЕБХУК ВІД APIFY.")
         
         if not data:
-            print("⚠️ Webhook отримано, але JSON порожній.")
             return web.Response(text="OK (empty)", status=200)
 
-        # Витягаємо масив постів
-        if isinstance(data, dict):
-            posts = data.get("items") or data.get("defaultDatasetItems") or [data]
-        elif isinstance(data, list):
-            posts = data
+        posts = []
+        
+        # 1. Перевіряємо, чи це стандартний вебхук (є datasetId)
+        dataset_id = data.get("resource", {}).get("defaultDatasetId")
+        
+        if dataset_id:
+            print(f"🔗 Знайдено ID датасету: {dataset_id}. Завантажуємо пости...")
+            url = f"https://api.apify.com/v2/datasets/{dataset_id}/items"
+            
+            # Робимо запит до Apify напряму
+            import aiohttp
+            async with aiohttp.ClientSession() as session:
+                async with session.get(url) as resp:
+                    if resp.status == 200:
+                        posts = await resp.json()
+                        print(f"📥 Успішно завантажено {len(posts)} постів!")
+                    else:
+                        print(f"❌ Помилка завантаження датасету: {resp.status}")
         else:
-            posts = [data]
+            # 2. Резервний варіант (якщо прийшли прямі дані)
+            if isinstance(data, dict):
+                posts = data.get("items") or data.get("defaultDatasetItems") or [data]
+            elif isinstance(data, list):
+                posts = data
 
-        print(f"🔍 Знайдено елементів/постів для обробки: {len(posts)}")
+        print(f"🔍 Кількість постів для обробки: {len(posts)}")
 
         for i, post in enumerate(posts):
             print(f"\n--- Обробка поста #{i+1} ---")
-            
-            # Якщо пост це рядок або щось дивне
             if not isinstance(post, dict):
-                print("❌ Пост не є словником, пропускаємо.")
                 continue
 
-            # ШУКАЄМО ТЕКСТ ПЕРШИМ (щоб на його основі згенерувати ID, якщо його немає)
-            raw_text = post.get("Text") or post.get("text") or post.get("previewDescription") or post.get("caption") or ""
+            # Шукаємо текст
+            raw_text = post.get("Text") or post.get("text") or post.get("previewDescription") or ""
             
             if not isinstance(raw_text, str) or len(raw_text.strip()) < 15:
-                print(f"⏭️ Пропуск: Текст відсутній або надто короткий (довжина {len(raw_text)}).")
+                print(f"⏭️ Пропуск: Текст відсутній або надто короткий.")
                 continue
 
-            # Шукаємо ID або створюємо його з перших 30 символів тексту, якщо ID відсутній
-            post_id = post.get("postId") or post.get("id") or post.get("url") or post.get("facebookUrl") or post.get("facebookID")
+            # Шукаємо ID або генеруємо з тексту
+            post_id = post.get("postId") or post.get("id") or post.get("url") or post.get("facebookUrl")
             if not post_id:
-                # Генеруємо надійний унікальний ID на основі тексту поста
                 post_id = str(hash(raw_text.strip()))
-                print(f"⚠️ ID не знайдено в полях, згенеровано автоматично з тексту: {post_id}")
-            else:
-                print(f"🆔 ID поста: {post_id}")
-
+                
             if post_id in PROCESSED_POSTS:
-                print(f"⏭️ Пропуск: Цей пост вже був оброблений раніше.")
+                print(f"⏭️ Пропуск: Пост вже оброблявся.")
                 continue
 
-            print("✅ Всі перевірки пройдені! Відправляємо до AI...")
+            print("✅ Дані коректні! Відправляємо до AI...")
             PROCESSED_POSTS.add(post_id)
 
             page_name = post.get("pageName") or post.get("Page Name") or "Facebook Джерело"
@@ -279,12 +288,12 @@ async def handle_apify_webhook(request):
                 parse_mode="Markdown",
                 reply_markup=get_post_keyboard(internal_id, post_url)
             )
-            print("🚀 Успішно відправлено в Telegram!")
+            print("🚀 Картка успішно відправлена в Telegram!")
 
         return web.Response(text="OK", status=200)
 
     except Exception as e:
-        print(f"❌ Помилка обробки Webhook: {e}")
+        print(f"❌ Критична помилка обробки Webhook: {e}")
         return web.Response(text="Handled Error", status=200)
 
 # 7. Запуск сервера та Polling для Bot Dispatcher (FSM та кнопки)
